@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/felixge/httpsnoop"
@@ -34,29 +35,50 @@ func Init(ctx context.Context, serviceName, version string) (func(context.Contex
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { slog.Error("telemetry_export_failed") }))
 	otel.SetLogger(logr.Discard())
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-	r := resource.NewSchemaless(resourceAttributes(serviceName, version)...)
-	// The SDK merges ambient identity even when WithResource is explicit.
-	if err := os.Unsetenv("OTEL_RESOURCE_ATTRIBUTES"); err != nil {
-		return nil, errors.New("cannot isolate telemetry resource")
-	}
-	if err := os.Unsetenv("OTEL_SERVICE_NAME"); err != nil {
-		return nil, errors.New("cannot isolate telemetry resource")
-	}
-	opts := []sdktrace.TracerProviderOption{sdktrace.WithResource(r)}
+	var exporter sdktrace.SpanExporter
 	if os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT") != "" || os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") != "" {
 		exportOptions, err := exporterOptions()
 		if err != nil {
 			return nil, err
 		}
-		exporter, err := otlptracehttp.New(ctx, exportOptions...)
+		httpExporter, err := otlptracehttp.New(ctx, exportOptions...)
 		if err != nil {
 			return nil, errors.New("invalid telemetry configuration")
 		}
-		opts = append(opts, sdktrace.WithBatcher(exporter))
+		exporter = httpExporter
 	}
-	p := sdktrace.NewTracerProvider(opts...)
+	p, err := newTracerProvider(serviceName, version, exporter)
+	if err != nil {
+		if exporter != nil {
+			_ = exporter.Shutdown(ctx)
+		}
+		return nil, err
+	}
 	otel.SetTracerProvider(p)
 	return p.Shutdown, nil
+}
+
+var resourceEnvMu sync.Mutex
+
+func newTracerProvider(serviceName, version string, exporter sdktrace.SpanExporter) (*sdktrace.TracerProvider, error) {
+	resourceEnvMu.Lock()
+	defer resourceEnvMu.Unlock()
+
+	r := resource.NewSchemaless(resourceAttributes(serviceName, version)...)
+	// WithResource merges the SDK's environment resource during provider construction.
+	for _, key := range []string{"OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME"} {
+		if value, present := os.LookupEnv(key); present {
+			if err := os.Unsetenv(key); err != nil {
+				return nil, errors.New("cannot isolate telemetry resource")
+			}
+			defer os.Setenv(key, value)
+		}
+	}
+	opts := []sdktrace.TracerProviderOption{sdktrace.WithResource(r)}
+	if exporter != nil {
+		opts = append(opts, sdktrace.WithBatcher(exporter))
+	}
+	return sdktrace.NewTracerProvider(opts...), nil
 }
 
 func resourceAttributes(serviceName, version string) []attribute.KeyValue {
@@ -75,21 +97,42 @@ func resourceAttributes(serviceName, version string) []attribute.KeyValue {
 }
 
 func exporterOptions() ([]otlptracehttp.Option, error) {
+	endpoint, err := exporterEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	headers, err := exporterHeaders()
+	if err != nil {
+		return nil, err
+	}
+	return []otlptracehttp.Option{
+		otlptracehttp.WithEndpointURL(endpoint),
+		otlptracehttp.WithHeaders(headers),
+		otlptracehttp.WithEncoding(otlptracehttp.EncodingProtobuf),
+		otlptracehttp.WithHTTPClient(exporterHTTPClient()),
+	}, nil
+}
+
+func exporterEndpoint() (string, error) {
 	raw := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
 	if raw == "" {
 		raw = strings.TrimRight(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"), "/") + "/v1/traces"
 	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return nil, errors.New("invalid telemetry endpoint")
+		return "", errors.New("invalid telemetry endpoint")
 	}
 	loopback := u.Hostname() == "localhost"
 	if ip := net.ParseIP(u.Hostname()); ip != nil {
 		loopback = ip.IsLoopback()
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !(loopback || clusterLocal(u.Hostname()))) {
-		return nil, errors.New("telemetry endpoint requires HTTPS")
+		return "", errors.New("telemetry endpoint requires HTTPS")
 	}
+	return u.String(), nil
+}
+
+func exporterHeaders() (map[string]string, error) {
 	headers := map[string]string{}
 	headerConfig := os.Getenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
 	if headerConfig == "" {
@@ -106,10 +149,29 @@ func exporterOptions() ([]otlptracehttp.Option, error) {
 			headers[key] = value
 		}
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("telemetry redirects are disabled") }}
-	return []otlptracehttp.Option{otlptracehttp.WithEndpointURL(u.String()), otlptracehttp.WithHeaders(headers), otlptracehttp.WithEncoding(otlptracehttp.EncodingProtobuf), otlptracehttp.WithHTTPClient(client)}, nil
+	return headers, nil
+}
+
+func exporterHTTPClient() *http.Client {
+	// Use a direct transport with Go's standard TLS certificate verification.
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("telemetry redirects are disabled")
+		},
+	}
 }
 
 // clusterLocal allows plain HTTP to in-cluster collectors, which never leave the cluster network.

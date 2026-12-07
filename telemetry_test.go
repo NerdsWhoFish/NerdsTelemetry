@@ -3,11 +3,14 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"go.opentelemetry.io/otel"
@@ -20,7 +23,8 @@ import (
 )
 
 func TestConfiguredDeploymentResourceReachesSpans(t *testing.T) {
-	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.environment.name=production,k8s.cluster.name=talos-home,k8s.namespace.name=pressroom,service.version=stale,user.email=private@example.test")
+	const resourceEnv = "deployment.environment.name=production,k8s.cluster.name=talos-home,k8s.namespace.name=pressroom,service.version=stale,user.email=private@example.test"
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", resourceEnv)
 	t.Setenv("OTEL_SERVICE_NAME", "stale")
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
@@ -32,11 +36,29 @@ func TestConfiguredDeploymentResourceReachesSpans(t *testing.T) {
 		otel.SetErrorHandler(previousErrorHandler)
 		slog.SetDefault(previousLogger)
 	})
+	assertResourceEnv := func() {
+		t.Helper()
+		if got := os.Getenv("OTEL_RESOURCE_ATTRIBUTES"); got != resourceEnv {
+			t.Errorf("OTEL_RESOURCE_ATTRIBUTES = %q, want %q", got, resourceEnv)
+		}
+		if got := os.Getenv("OTEL_SERVICE_NAME"); got != "stale" {
+			t.Errorf("OTEL_SERVICE_NAME = %q, want stale", got)
+		}
+	}
+
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "invalid-endpoint")
+	if _, err := Init(context.Background(), "sample-service", "tested-build"); err == nil {
+		t.Fatal("Init accepted an invalid endpoint")
+	}
+	assertResourceEnv()
+
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
 	shutdown, err := Init(context.Background(), "sample-service", "tested-build")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = shutdown(context.Background()) })
+	assertResourceEnv()
 	recorder := tracetest.NewSpanRecorder()
 	otel.GetTracerProvider().(*sdktrace.TracerProvider).RegisterSpanProcessor(recorder)
 	_, span := Start(context.Background(), "resource_probe")
@@ -88,6 +110,10 @@ func TestExporterPinsTLSProtobufAndResourcePrivacy(t *testing.T) {
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "user.email=private@example.test")
 	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "")
+	previousTransport := http.DefaultTransport
+	http.DefaultTransport = struct{ http.RoundTripper }{previousTransport}
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
 	opts, err := exporterOptions()
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +137,26 @@ func TestExporterPinsTLSProtobufAndResourcePrivacy(t *testing.T) {
 		}
 	default:
 		t.Fatal("export not delivered")
+	}
+}
+
+func TestExporterHTTPClientIgnoresApplicationTLSSettings(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+
+	previousTransport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+
+	client := exporterHTTPClient()
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Get(server.URL)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuthority) {
+		t.Fatalf("got %v, want an unknown certificate authority error", err)
 	}
 }
 
