@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/felixge/httpsnoop"
@@ -47,38 +46,41 @@ func Init(ctx context.Context, serviceName, version string) (func(context.Contex
 		}
 		exporter = httpExporter
 	}
-	p, err := newTracerProvider(serviceName, version, exporter)
-	if err != nil {
-		if exporter != nil {
-			_ = exporter.Shutdown(ctx)
-		}
-		return nil, err
-	}
+	p := newTracerProvider(serviceName, version, exporter)
 	otel.SetTracerProvider(p)
 	return p.Shutdown, nil
 }
 
-var resourceEnvMu sync.Mutex
-
-func newTracerProvider(serviceName, version string, exporter sdktrace.SpanExporter) (*sdktrace.TracerProvider, error) {
-	resourceEnvMu.Lock()
-	defer resourceEnvMu.Unlock()
-
+func newTracerProvider(serviceName, version string, exporter sdktrace.SpanExporter) *sdktrace.TracerProvider {
 	r := resource.NewSchemaless(resourceAttributes(serviceName, version)...)
-	// WithResource merges the SDK's environment resource during provider construction.
-	for _, key := range []string{"OTEL_RESOURCE_ATTRIBUTES", "OTEL_SERVICE_NAME"} {
-		if value, present := os.LookupEnv(key); present {
-			if err := os.Unsetenv(key); err != nil {
-				return nil, errors.New("cannot isolate telemetry resource")
-			}
-			defer os.Setenv(key, value)
-		}
-	}
 	opts := []sdktrace.TracerProviderOption{sdktrace.WithResource(r)}
 	if exporter != nil {
-		opts = append(opts, sdktrace.WithBatcher(exporter))
+		// WithResource merges environment attributes. Replace that resource at export.
+		opts = append(opts, sdktrace.WithBatcher(resourceExporter{SpanExporter: exporter, resource: r}))
 	}
-	return sdktrace.NewTracerProvider(opts...), nil
+	return sdktrace.NewTracerProvider(opts...)
+}
+
+type resourceExporter struct {
+	sdktrace.SpanExporter
+	resource *resource.Resource
+}
+
+func (e resourceExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
+	outbound := make([]sdktrace.ReadOnlySpan, len(spans))
+	for i, span := range spans {
+		outbound[i] = spanWithResource{ReadOnlySpan: span, resource: e.resource}
+	}
+	return e.SpanExporter.ExportSpans(ctx, outbound)
+}
+
+type spanWithResource struct {
+	sdktrace.ReadOnlySpan
+	resource *resource.Resource
+}
+
+func (s spanWithResource) Resource() *resource.Resource {
+	return s.resource
 }
 
 func resourceAttributes(serviceName, version string) []attribute.KeyValue {

@@ -14,9 +14,12 @@ OpenTelemetry tracer provider, propagator and default slog logger. Call the
 returned shutdown function with a bounded context on exit to flush spans.
 
 An OTLP/HTTP exporter is attached when either endpoint variable has a non-empty
-value. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` takes precedence and uses the path
-you supply (or `/` when omitted). Otherwise, the exporter appends `/v1/traces`
-to `OTEL_EXPORTER_OTLP_ENDPOINT` after trimming trailing slashes.
+value. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` takes precedence and defaults to
+`/` when its path is omitted. Otherwise, the module appends `/v1/traces` to
+`OTEL_EXPORTER_OTLP_ENDPOINT` after trimming trailing slashes. The OpenTelemetry
+HTTP exporter decodes the endpoint path before building the request, so an
+escaped slash (`%2F`) becomes a path separator. Use a collector ingestion route
+that works with the decoded path.
 
 For a local collector with an OTLP/HTTP receiver listening on port 4318, set
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`. Spans are sent to
