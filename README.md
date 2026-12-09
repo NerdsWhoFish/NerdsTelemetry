@@ -4,9 +4,15 @@ Shared Go telemetry for Nerds Who Fish services. The module provides OTLP/HTTP
 trace export, JSON logs correlated with spans, HTTP route instrumentation and a
 pgx query tracer that omits SQL and query arguments.
 
-Import `github.com/NerdsWhoFish/NerdsTelemetry` and pin a published version in
-`go.mod`. Configure private module access in development and CI before fetching
-the module.
+From your Go module, run the following command to pin v0.1.0 in `go.mod`.
+
+```sh
+go get github.com/NerdsWhoFish/NerdsTelemetry@v0.1.0
+```
+
+Import `github.com/NerdsWhoFish/NerdsTelemetry` in your Go code. The default Go
+module proxy serves this public release without credentials or a `GOPRIVATE`
+entry for the module, both locally and in CI.
 
 Call `telemetry.Init(ctx, serviceName, version)` once at process startup. Pass
 the deployed service name and build version. This configures the global
